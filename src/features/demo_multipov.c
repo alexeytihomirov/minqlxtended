@@ -52,6 +52,14 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 // server never sends more (SV_AddEntToSnapshot stops at MAX_SNAPSHOT_ENTITIES).
 #define MP_MAX_SNAPSHOT_ENTITIES 256
 
+// The player data channel; see demo_multipov.h.
+#define MP_CHANNEL_TOP 1021
+#define MP_CHANNEL_MAX_CLIENTS 32
+#define MP_CHANNEL_MAGIC 0xFB
+#define MP_CHANNEL_VERSION 1
+
+static cvar_t* sv_demoMultiPovChannel;
+
 // What a real follow spectator carries.
 #define MP_SPECTATOR_VIEWHEIGHT 26
 #define MP_PERS_TEAM 3 // the persistant[] index of the team
@@ -113,8 +121,11 @@ typedef struct {
     int dropped;
 } mp_cand_t;
 static mp_cand_t mp_cand[MAX_GENTITIES];
+static demo_entityState_t mp_chan[2 * MP_CHANNEL_MAX_CLIENTS];
+static uint8_t mp_used[MAX_GENTITIES]; // entity numbers a real entity holds this frame
 
 // Once-per-map log lines.
+static int mp_logged_channel;
 static int mp_logged_cap;
 static int mp_logged_size;
 static int mp_logged_cmds;
@@ -345,9 +356,10 @@ static void mp_find_anchor(void) {
 }
 
 static void mp_reset_logs(void) {
-    mp_logged_cap  = 0;
-    mp_logged_size = 0;
-    mp_logged_cmds = 0;
+    mp_logged_channel = 0;
+    mp_logged_cap     = 0;
+    mp_logged_size    = 0;
+    mp_logged_cmds    = 0;
 }
 
 /*
@@ -385,6 +397,7 @@ static int mp_collect_entities(const float* eye) {
     if (n > MAX_GENTITIES) {
         n = MAX_GENTITIES;
     }
+    memset(mp_used, 0, sizeof(mp_used));
     for (int e = 0; e < n; e++) {
         const sharedEntity_t* ent = mp_gent(e);
         if (!ent->r.linked) {
@@ -427,13 +440,153 @@ static int mp_collect_entities(const float* eye) {
         }
         c->dist2   = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
         c->dropped = 0;
+        mp_used[e] = 1;
+    }
+    return count;
+}
+
+static void mp_channel_float(demo_entityState_t* es, int index, int value) {
+    float v = (float)value;
+    switch (index / 3) {
+    case 0:
+        es->pos.trBase[index % 3] = v;
+        break;
+    case 1:
+        es->pos.trDelta[index % 3] = v;
+        break;
+    case 2:
+        es->apos.trBase[index % 3] = v;
+        break;
+    case 3:
+        es->apos.trDelta[index % 3] = v;
+        break;
+    case 4:
+        es->origin[index % 3] = v;
+        break;
+    case 5:
+        es->origin2[index % 3] = v;
+        break;
+    case 6:
+        es->angles[index % 3] = v;
+        break;
+    default:
+        es->angles2[index % 3] = v;
+        break;
+    }
+}
+
+static void mp_channel_int(demo_entityState_t* es, int index, int value) {
+    switch (index) {
+    case 0:
+        es->pos.trTime = value;
+        break;
+    case 1:
+        es->pos.trDuration = value;
+        break;
+    case 2:
+        es->pos.gravity = value;
+        break;
+    case 3:
+        es->apos.trTime = value;
+        break;
+    case 4:
+        es->apos.trDuration = value;
+        break;
+    case 5:
+        es->apos.gravity = value;
+        break;
+    case 6:
+        es->time = value;
+        break;
+    case 7:
+        es->time2 = value;
+        break;
+    default:
+        es->jumpTime = value;
+        break;
+    }
+}
+
+// Player c's two channel pages; see demo_multipov.h for the layout.
+static void mp_channel_pages(demo_entityState_t out[2], const playerState_t* p, int c) {
+    int floats[2][24];
+    int ints[2][9];
+    for (int i = 0; i < 16; i++) {
+        floats[0][i] = p->ammo[i];
+    }
+    for (int i = 0; i < 8; i++) {
+        floats[0][16 + i] = p->stats[i];
+        floats[1][i]      = p->stats[8 + i];
+    }
+    for (int i = 0; i < 16; i++) {
+        floats[1][8 + i] = p->persistant[i];
+    }
+    for (int i = 0; i < 9; i++) {
+        ints[0][i] = p->powerups[i];
+    }
+    for (int i = 0; i < 7; i++) {
+        ints[1][i] = p->powerups[9 + i];
+    }
+    ints[1][7] = p->pm_flags;
+    ints[1][8] = p->eFlags;
+
+    for (int page = 0; page < 2; page++) {
+        demo_entityState_t* es = &out[page];
+        memset(es, 0, sizeof(*es));
+        es->number      = MP_CHANNEL_TOP - 2 * c - page;
+        es->eType       = ET_INVISIBLE;
+        es->modelindex2 = MP_CHANNEL_MAGIC;
+        es->frame       = MP_CHANNEL_VERSION;
+        es->clientNum   = c;
+        es->generic1    = page;
+        for (int i = 0; i < 24; i++) {
+            mp_channel_float(es, i, floats[page][i]);
+        }
+        for (int i = 0; i < 9; i++) {
+            mp_channel_int(es, i, ints[page][i]);
+        }
+    }
+    out[0].weapon   = p->weapon;
+    out[0].legsAnim = p->weaponstate;
+    out[1].weapon   = p->pm_type;
+}
+
+// Channel entities for every in-game player, in entity number order.
+static int mp_collect_channel(void) {
+    if (!sv_demoMultiPovChannel || !sv_demoMultiPovChannel->integer) {
+        return 0;
+    }
+    int count = 0;
+    int n     = mp_maxclients();
+    if (n > MP_CHANNEL_MAX_CLIENTS) {
+        n = MP_CHANNEL_MAX_CLIENTS;
+    }
+    // The highest client has the lowest numbers, and page 1 sits below page 0.
+    for (int c = n - 1; c >= 0; c--) {
+        if (!mp_in_game(c)) {
+            continue;
+        }
+        int num0 = MP_CHANNEL_TOP - 2 * c;
+        if (mp_used[num0] || mp_used[num0 - 1]) {
+            if (!mp_logged_channel) {
+                mp_logged_channel = 1;
+                DebugPrint("demo: multi-POV channel entity %d or %d of client %d is a real entity; "
+                           "that client's channel is left out while it is\n",
+                           num0, num0 - 1, c);
+            }
+            continue;
+        }
+        demo_entityState_t pages[2];
+        mp_channel_pages(pages, mp_ps(c), c);
+        mp_chan[count++] = pages[1];
+        mp_chan[count++] = pages[0];
     }
     return count;
 }
 
 // Keeps the snapshot within MP_MAX_SNAPSHOT_ENTITIES: items farthest from the camera go first,
-// then any other non-player entity. Players, missiles and events always stay. reserved is room
-// kept for entities that are not candidates.
+// then any other non-player entity. Players, missiles, events and the channel always stay.
+// reserved is the channel's share.
 static void mp_apply_cap(int real, int reserved) {
     int over = real + reserved - MP_MAX_SNAPSHOT_ENTITIES;
     if (over <= 0) {
@@ -470,11 +623,21 @@ static void mp_apply_cap(int real, int reserved) {
     }
 }
 
-static void mp_take_entities(int real) {
+// The kept candidates and the channel, merged in entity number order.
+static void mp_take_entities(int real, int chan) {
+    int i = 0, j = 0;
     mp_cur_count = 0;
-    for (int i = 0; i < real; i++) {
-        if (!mp_cand[i].dropped) {
-            mp_cur_ents[mp_cur_count++] = mp_cand[i].es;
+    while (i < real || j < chan) {
+        while (i < real && mp_cand[i].dropped) {
+            i++;
+        }
+        if (i >= real && j >= chan) {
+            break;
+        }
+        if (j >= chan || (i < real && mp_cand[i].es.number < mp_chan[j].number)) {
+            mp_cur_ents[mp_cur_count++] = mp_cand[i++].es;
+        } else {
+            mp_cur_ents[mp_cur_count++] = mp_chan[j++];
         }
     }
 }
@@ -764,8 +927,9 @@ static void mp_frame(void) {
     mp_build_ps(&ps, recorder, svs->time);
 
     int real = mp_collect_entities(ps.origin);
-    mp_apply_cap(real, 0);
-    mp_take_entities(real);
+    int chan = mp_collect_channel();
+    mp_apply_cap(real, chan);
+    mp_take_entities(real, chan);
 
     int full       = !mp_prev_valid || (stream_open && Stream_MultiPovWantsFull());
     unsigned taken = 0;
@@ -797,6 +961,13 @@ static void mp_frame(void) {
     mp_prev_count = mp_cur_count;
     memcpy(mp_prev_ents, mp_cur_ents, (size_t)mp_cur_count * sizeof(mp_cur_ents[0]));
     mp_prev_valid = 1;
+}
+
+void MultiPov_Init(void) {
+    if (!Cvar_Get) {
+        return;
+    }
+    sv_demoMultiPovChannel = Cvar_Get("sv_demoMultiPovChannel", "0", CVAR_ARCHIVE);
 }
 
 void MultiPov_Frame(void) {

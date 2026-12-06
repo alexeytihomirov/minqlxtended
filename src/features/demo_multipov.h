@@ -37,6 +37,28 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
  * only, all of it.
  */
 
+/*
+ * sv_demoMultiPovChannel 1 adds a player data channel: every in-game player below slot 32 gets
+ * two ET_INVISIBLE entities, numbered 1021 - 2c and 1020 - 2c for client c, that carry what the
+ * followed player's playerState shows but no entity does (ammo, stats, persistant, powerups),
+ * so a viewer of the file can show any player's numbers. The client game does not draw
+ * ET_INVISIBLE entities. Layout, version 1, per entity:
+ *
+ *   modelindex2 0xFB (the tag), frame 1 (the version), clientNum c, generic1 the page (0 or 1)
+ *   24 values as floats, in pos.trBase, pos.trDelta, apos.trBase, apos.trDelta, origin,
+ *     origin2, angles, angles2 (three each):
+ *       page 0: ammo[0..15], stats[0..7]
+ *       page 1: stats[8..15], persistant[0..15]
+ *   9 values as integers, in pos.trTime, pos.trDuration, pos.gravity, apos.trTime,
+ *     apos.trDuration, apos.gravity, time, time2, jumpTime:
+ *       page 0: powerups[0..8]
+ *       page 1: powerups[9..15], pm_flags, eFlags
+ *   page 0: weapon in weapon, weaponstate in legsAnim. page 1: pm_type in weapon.
+ *
+ * A player whose two numbers a real entity holds is left out while it does.
+ */
+void MultiPov_Init(void);
+
 // Once per server frame, after G_RunFrame and the game event poll. Both builds.
 void MultiPov_Frame(void);
 
